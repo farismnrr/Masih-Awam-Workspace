@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Bot, Check, Copy, Eye, EyeOff, KeyRound, ShieldCheck } from "lucide-react";
-import { changePassword } from "@/adapters/auth-api";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Bot, Check, Copy, GitBranch, KeyRound, ShieldCheck, Trash2, Wrench } from "lucide-react";
+import { ensureMcpToken, revokeMcpToken, type McpTokenState } from "@/adapters/mcp-api";
+import { InlineStatusSkeleton, PanelListSkeleton } from "@/components/PageSkeletons";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -10,30 +11,108 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { buildAgentSkillInstallPrompt, normalizeWorkspaceOrigin } from "@/domain/agent-skill-setup";
 import { useAuthStore } from "@/store/auth-store";
 
-export function WorkspaceSettingsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+const ScopedGrantsCard = lazy(() =>
+  import("@/components/ScopedGrantsCard").then((m) => ({ default: m.ScopedGrantsCard })),
+);
+const WorkspaceGitHubTab = lazy(() =>
+  import("@/components/WorkspaceGitHubTab").then((m) => ({ default: m.WorkspaceGitHubTab })),
+);
+const WorkspaceToolchainsTab = lazy(() =>
+  import("@/components/WorkspaceToolchainsTab").then((m) => ({ default: m.WorkspaceToolchainsTab })),
+);
+
+function maskBearerToken(token: string): string {
+  if (token.length <= 16) return `${token.slice(0, 6)}••••`;
+  return `${token.slice(0, 14)}••••${token.slice(-4)}`;
+}
+
+function formatExpiry(iso?: string): string {
+  if (!iso) return "Valid for 24 hours";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "Valid for 24 hours";
+  return `Expires ${d.toLocaleString()}`;
+}
+
+export type WorkspaceSettingsTab = "agent" | "github" | "toolchains" | "security";
+
+export function WorkspaceSettingsDialog({
+  open,
+  initialTab = "agent",
+  onClose,
+}: {
+  open: boolean;
+  initialTab?: WorkspaceSettingsTab;
+  onClose: () => void;
+}) {
+  const [tabOverride, setTabOverride] = useState<WorkspaceSettingsTab | null>(null);
+  const activeTab = tabOverride ?? initialTab;
+  const setActiveTab = setTabOverride;
+  const handleClose = () => {
+    setTabOverride(null);
+    onClose();
+  };
   const user = useAuthStore((s) => s.user);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
+  const [tokenState, setTokenState] = useState<McpTokenState | null>(null);
+  const [tokenLoading, setTokenLoading] = useState(false);
+  const [tokenBusy, setTokenBusy] = useState(false);
+  const [tokenError, setTokenError] = useState<string | null>(null);
+  const [revokedNotice, setRevokedNotice] = useState(false);
   const dialogBodyRef = useRef<HTMLDivElement>(null);
-
-  const [currentPassword, setCurrentPassword] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [showCurrent, setShowCurrent] = useState(false);
-  const [showNew, setShowNew] = useState(false);
-  const [showConfirm, setShowConfirm] = useState(false);
-  const [savingPassword, setSavingPassword] = useState(false);
-  const [passwordError, setPasswordError] = useState<string | null>(null);
-  const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
 
   const rawOrigin = typeof window !== "undefined" ? window.location.origin : undefined;
   const origin = useMemo(() => normalizeWorkspaceOrigin(rawOrigin), [rawOrigin]);
-  const prompt = useMemo(() => buildAgentSkillInstallPrompt({ origin }), [origin]);
+  const prompt = useMemo(
+    () =>
+      buildAgentSkillInstallPrompt({
+        origin,
+        bearerToken: tokenState?.active ? tokenState.token : undefined,
+        expiresAt: tokenState?.active ? tokenState.expiresAt : undefined,
+      }),
+    [origin, tokenState],
+  );
+
+  const tokenGenRef = useRef(0);
+
+  const loadToken = useCallback(async () => {
+    const gen = ++tokenGenRef.current;
+    setTokenLoading(true);
+    setTokenError(null);
+    setRevokedNotice(false);
+    try {
+      const next = await ensureMcpToken();
+      if (gen !== tokenGenRef.current) return;
+      setTokenState(next);
+    } catch (err) {
+      if (gen !== tokenGenRef.current) return;
+      setTokenError(err instanceof Error ? err.message : "Failed to load MCP Bearer token.");
+    } finally {
+      if (gen === tokenGenRef.current) {
+        setTokenLoading(false);
+      }
+    }
+  }, []);
+
+  const cancelTokenLoad = useCallback(() => {
+    tokenGenRef.current++;
+  }, []);
+
+  useEffect(() => {
+    if (!open || activeTab !== "agent") return;
+    let active = true;
+    queueMicrotask(() => {
+      if (active) void loadToken();
+    });
+    return () => {
+      active = false;
+      cancelTokenLoad();
+    };
+  }, [open, activeTab, loadToken, cancelTokenLoad]);
 
   useEffect(() => {
     if (!copied) return;
@@ -43,18 +122,26 @@ export function WorkspaceSettingsDialog({ open, onClose }: { open: boolean; onCl
 
   function handleDialogOpenChange(isOpen: boolean) {
     if (isOpen) return;
-    setCurrentPassword("");
-    setNewPassword("");
-    setConfirmPassword("");
-    setShowCurrent(false);
-    setShowNew(false);
-    setShowConfirm(false);
-    setPasswordError(null);
-    setPasswordSuccess(null);
-    onClose();
+    handleClose();
+  }
+
+  async function handleRevoke() {
+    setTokenBusy(true);
+    setTokenError(null);
+    try {
+      await revokeMcpToken();
+      setTokenState({ active: false });
+      setRevokedNotice(true);
+      setCopied(false);
+    } catch (err) {
+      setTokenError(err instanceof Error ? err.message : "Failed to revoke MCP Bearer token.");
+    } finally {
+      setTokenBusy(false);
+    }
   }
 
   async function handleCopy() {
+    if (!tokenState?.active || !tokenState.token) return;
     setCopyError(null);
     try {
       if (window.isSecureContext && navigator.clipboard?.writeText) {
@@ -87,39 +174,7 @@ export function WorkspaceSettingsDialog({ open, onClose }: { open: boolean; onCl
     }
   }
 
-  async function handleChangePassword(event: FormEvent) {
-    event.preventDefault();
-    setPasswordError(null);
-    setPasswordSuccess(null);
-    if (!currentPassword) {
-      setPasswordError("Enter your current password.");
-      return;
-    }
-    if (!newPassword) {
-      setPasswordError("Enter a new password.");
-      return;
-    }
-    if (newPassword === currentPassword) {
-      setPasswordError("New password must be different from your current password.");
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      setPasswordError("New password and confirmation do not match.");
-      return;
-    }
-
-    setSavingPassword(true);
-    const result = await changePassword(currentPassword, newPassword, confirmPassword);
-    setSavingPassword(false);
-    if (!result.ok) {
-      setPasswordError(result.message);
-      return;
-    }
-    setCurrentPassword("");
-    setNewPassword("");
-    setConfirmPassword("");
-    setPasswordSuccess("Password updated successfully. Other active sessions have been signed out.");
-  }
+  const hasActiveToken = Boolean(tokenState?.active && tokenState.token);
 
   return (
     <Dialog open={open} onOpenChange={handleDialogOpenChange}>
@@ -131,15 +186,23 @@ export function WorkspaceSettingsDialog({ open, onClose }: { open: boolean; onCl
           </DialogDescription>
         </DialogHeader>
 
-        <Tabs defaultValue="agent" className="min-w-0">
-          <TabsList className="grid w-full grid-cols-2">
+        <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as WorkspaceSettingsTab)} className="min-w-0">
+          <TabsList className="grid w-full grid-cols-4">
             <TabsTrigger value="agent" className="gap-1.5 text-xs">
               <Bot className="size-3.5" />
               Agent &amp; MCP
             </TabsTrigger>
+            <TabsTrigger value="github" className="gap-1.5 text-xs">
+              <GitBranch className="size-3.5" />
+              GitHub
+            </TabsTrigger>
+            <TabsTrigger value="toolchains" className="gap-1.5 text-xs">
+              <Wrench className="size-3.5" />
+              Toolchains &amp; LSP
+            </TabsTrigger>
             <TabsTrigger value="security" className="gap-1.5 text-xs">
               <ShieldCheck className="size-3.5" />
-              Account &amp; Security
+              Security
             </TabsTrigger>
           </TabsList>
 
@@ -151,9 +214,74 @@ export function WorkspaceSettingsDialog({ open, onClose }: { open: boolean; onCl
                   <code className="truncate font-mono text-xs text-foreground">{origin}/mcp</code>
                 </div>
                 <Badge variant="secondary" className="shrink-0 font-mono text-[11px]">
-                  Streamable HTTP · OAuth 2.1
+                  Streamable HTTP · Bearer (24h)
                 </Badge>
               </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 px-3.5 py-2.5">
+                {tokenLoading ? (
+                  <div className="w-full">
+                    <InlineStatusSkeleton label="Loading 24h MCP Bearer token..." />
+                  </div>
+                ) : hasActiveToken && tokenState?.token ? (
+                  <>
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <KeyRound className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                        <code className="truncate font-mono text-xs text-foreground">
+                          {maskBearerToken(tokenState.token)}
+                        </code>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        {formatExpiry(tokenState.expiresAt)}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={tokenBusy}
+                      onClick={() => void handleRevoke()}
+                      className="shrink-0 text-destructive hover:text-destructive"
+                    >
+                      <Trash2 className="size-3.5" />
+                      Revoke
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="text-xs font-medium text-foreground">
+                        {revokedNotice ? "Bearer token revoked" : "No active Bearer token"}
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {revokedNotice
+                          ? "Bearer token revoked. Any AI agent using the previous token can no longer access MCP."
+                          : "Generate a 24-hour Bearer token to connect your AI agent without interactive login."}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={tokenBusy}
+                      onClick={() => void loadToken()}
+                      className="shrink-0"
+                    >
+                      <KeyRound className="size-3.5" />
+                      Generate Token (24h)
+                    </Button>
+                  </>
+                )}
+              </div>
+
+              {tokenError && (
+                <div role="alert" className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                  <span>{tokenError}</span>
+                  <Button type="button" size="xs" variant="ghost" onClick={() => void loadToken()}>
+                    Retry
+                  </Button>
+                </div>
+              )}
 
               <div className="min-w-0 overflow-hidden rounded-lg border border-border bg-card">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3.5 py-2">
@@ -162,6 +290,7 @@ export function WorkspaceSettingsDialog({ open, onClose }: { open: boolean; onCl
                     type="button"
                     size="xs"
                     variant="ghost"
+                    disabled={tokenLoading || !hasActiveToken}
                     aria-label={copied ? "Copied prompt" : "Copy prompt"}
                     onClick={() => void handleCopy()}
                   >
@@ -179,7 +308,23 @@ export function WorkspaceSettingsDialog({ open, onClose }: { open: boolean; onCl
                   {copyError}
                 </p>
               )}
+
+              <Suspense fallback={<PanelListSkeleton rows={3} label="Loading scoped grants..." />}>
+                <ScopedGrantsCard />
+              </Suspense>
             </div>
+          </TabsContent>
+
+          <TabsContent value="github" className="mt-3">
+            <Suspense fallback={<PanelListSkeleton rows={3} label="Loading GitHub settings..." />}>
+              <WorkspaceGitHubTab />
+            </Suspense>
+          </TabsContent>
+
+          <TabsContent value="toolchains" className="mt-3">
+            <Suspense fallback={<PanelListSkeleton rows={4} label="Loading toolchains..." />}>
+              <WorkspaceToolchainsTab />
+            </Suspense>
           </TabsContent>
 
           <TabsContent value="security" className="mt-3">
@@ -191,111 +336,20 @@ export function WorkspaceSettingsDialog({ open, onClose }: { open: boolean; onCl
                     <p className="truncate text-[11px] text-muted-foreground">{user.email}</p>
                   </div>
                   <Badge variant="secondary" className="shrink-0 text-[11px]">
-                    Signed in
+                    Nexus SSO
                   </Badge>
                 </div>
               )}
 
-              <form onSubmit={(e) => void handleChangePassword(e)} className="space-y-3 rounded-lg border border-border bg-card p-4">
+              <div className="space-y-2 rounded-lg border border-border bg-card p-4">
                 <div className="flex items-center gap-2">
-                  <KeyRound className="size-4 text-primary" />
-                  <h3 className="text-sm font-semibold text-foreground">Change Password</h3>
+                  <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
+                  <h3 className="text-sm font-semibold text-foreground">Single Sign-On (OIDC)</h3>
                 </div>
-
-                <div className="space-y-1.5">
-                  <label htmlFor="ws-current-password" className="text-xs font-medium text-foreground">
-                    Current Password
-                  </label>
-                  <div className="relative">
-                    <Input
-                      id="ws-current-password"
-                      type={showCurrent ? "text" : "password"}
-                      autoComplete="current-password"
-                      value={currentPassword}
-                      onChange={(e) => setCurrentPassword(e.target.value)}
-                      placeholder="Enter current password"
-                      className="pr-9 text-xs"
-                    />
-                    <button
-                      type="button"
-                      aria-label={showCurrent ? "Hide current password" : "Show current password"}
-                      onClick={() => setShowCurrent((v) => !v)}
-                      className="absolute inset-y-0 right-2 flex items-center text-muted-foreground hover:text-foreground"
-                    >
-                      {showCurrent ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5">
-                    <label htmlFor="ws-new-password" className="text-xs font-medium text-foreground">
-                      New Password
-                    </label>
-                    <div className="relative">
-                      <Input
-                        id="ws-new-password"
-                        type={showNew ? "text" : "password"}
-                        autoComplete="new-password"
-                        value={newPassword}
-                        onChange={(e) => setNewPassword(e.target.value)}
-                        placeholder="Enter new password"
-                        className="pr-9 text-xs"
-                      />
-                      <button
-                        type="button"
-                        aria-label={showNew ? "Hide new password" : "Show new password"}
-                        onClick={() => setShowNew((v) => !v)}
-                        className="absolute inset-y-0 right-2 flex items-center text-muted-foreground hover:text-foreground"
-                      >
-                        {showNew ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label htmlFor="ws-confirm-password" className="text-xs font-medium text-foreground">
-                      Confirm New Password
-                    </label>
-                    <div className="relative">
-                      <Input
-                        id="ws-confirm-password"
-                        type={showConfirm ? "text" : "password"}
-                        autoComplete="new-password"
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="Re-enter new password"
-                        className="pr-9 text-xs"
-                      />
-                      <button
-                        type="button"
-                        aria-label={showConfirm ? "Hide confirm password" : "Show confirm password"}
-                        onClick={() => setShowConfirm((v) => !v)}
-                        className="absolute inset-y-0 right-2 flex items-center text-muted-foreground hover:text-foreground"
-                      >
-                        {showConfirm ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {passwordError && (
-                  <p role="alert" className="text-xs text-destructive">
-                    {passwordError}
-                  </p>
-                )}
-                {passwordSuccess && (
-                  <p role="status" className="text-xs text-primary">
-                    {passwordSuccess}
-                  </p>
-                )}
-
-                <div className="flex justify-end pt-1">
-                  <Button type="submit" size="sm" disabled={savingPassword}>
-                    {savingPassword ? "Updating..." : "Update Password"}
-                  </Button>
-                </div>
-              </form>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  Authentication, passwords, and session management are handled by Masih Awam Nexus via OIDC Authorization Code + PKCE.
+                </p>
+              </div>
             </div>
           </TabsContent>
         </Tabs>

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -56,7 +57,7 @@ func probeBwrap() bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bwrap", "--unshare-pid", "--ro-bind", "/", "/", "--", "true")
+	cmd := exec.CommandContext(ctx, "bwrap", "--unshare-pid", "--size", "1048576", "--tmpfs", "/tmp", "--ro-bind", "/", "/", "--", "true")
 	return cmd.Run() == nil
 }
 
@@ -90,11 +91,27 @@ func detectOSCapabilities(requested SandboxDriver) SandboxCapabilities {
 			caps.ActiveDriver = DriverBasic
 		}
 	}
+	switch caps.ActiveDriver {
+	case DriverBwrap:
+		caps.FilesystemIsolation = true
+		caps.ProcessIsolation = true
+		caps.NetworkIsolation = true
+		caps.ResourceLimits = true
+		caps.StorageQuotaIsolation = true
+	case DriverLandlock:
+		caps.FilesystemIsolation = true
+		caps.ResourceLimits = true
+		caps.BlockedReason = "Landlock provides filesystem isolation only; bwrap is required for PID/network namespace isolation."
+	default:
+		caps.ResourceLimits = true
+		caps.DegradedMode = true
+		caps.BlockedReason = "OS sandbox unavailable (bwrap and Landlock disabled); running in degraded basic mode."
+	}
 	return caps
 }
 
 func applyOSSandbox(workDir string, cmd *exec.Cmd, opts SandboxOptions, driver SandboxDriver) (func(), error) {
-	useLandlock := driver == DriverLandlock || (driver == DriverBwrap && cachedLLABI > 0)
+	useLandlock := driver == DriverLandlock
 	spec, err := buildShimSpec(workDir, cmd, opts, useLandlock)
 	if err != nil {
 		return nil, err
@@ -126,7 +143,19 @@ func wrapCmdWithBwrap(cmd *exec.Cmd, spec shimSpec) error {
 	if spec.IsolateNet {
 		args = append(args, "--unshare-net")
 	}
-	args = append(args, "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp")
+	args = append(args, "--dev", "/dev", "--proc", "/proc")
+	if spec.TmpfsSizeBytes > 0 {
+		sizeArg := strconv.FormatInt(spec.TmpfsSizeBytes, 10)
+		args = append(args, "--size", sizeArg, "--tmpfs", "/tmp")
+		if len(spec.QuotaScratchDirs) > 0 {
+			args = append(args, "--size", sizeArg, "--tmpfs", "/sandbox-rw")
+			for _, dir := range spec.QuotaScratchDirs {
+				args = append(args, "--dir", dir)
+			}
+		}
+	} else {
+		args = append(args, "--tmpfs", "/tmp")
+	}
 
 	bound := map[string]bool{}
 	roBindIfExists := func(p string) {
@@ -152,7 +181,15 @@ func wrapCmdWithBwrap(cmd *exec.Cmd, spec shimSpec) error {
 		roBindIfExists(sysDir)
 	}
 	if spec.ToolchainDir != "" {
-		roBindIfExists(spec.ToolchainDir)
+		if source, sourceErr := toolchainBindSource(spec.ToolchainDir); sourceErr != nil {
+			return fmt.Errorf("resolve toolchain directory for sandbox: %w", sourceErr)
+		} else if source != "" {
+			toolchainPath := filepath.Clean(spec.ToolchainDir)
+			if !bound[toolchainPath] {
+				args = append(args, "--ro-bind", source, toolchainPath)
+				bound[toolchainPath] = true
+			}
+		}
 	}
 	for _, extra := range spec.ExtraReadPaths {
 		roBindIfExists(extra)
@@ -164,10 +201,20 @@ func wrapCmdWithBwrap(cmd *exec.Cmd, spec shimSpec) error {
 		roBindIfExists(filepath.Dir(spec.Target))
 	}
 	if spec.WorkDir != "" {
-		args = append(args, "--bind", spec.WorkDir, spec.WorkDir, "--chdir", spec.WorkDir)
+		if spec.ReadOnlyWorkDir {
+			args = append(args, "--ro-bind", spec.WorkDir, spec.WorkDir, "--chdir", spec.WorkDir)
+		} else {
+			args = append(args, "--bind", spec.WorkDir, spec.WorkDir, "--chdir", spec.WorkDir)
+		}
 	}
-	if spec.TmpDir != "" && !strings.HasPrefix(spec.TmpDir, spec.WorkDir+string(os.PathSeparator)) && spec.TmpDir != spec.WorkDir {
+	if spec.TmpDir != "" && (!spec.ReadOnlyWorkDir || spec.TmpfsSizeBytes <= 0) && !strings.HasPrefix(spec.TmpDir, spec.WorkDir+string(os.PathSeparator)) && spec.TmpDir != spec.WorkDir {
 		args = append(args, "--bind", spec.TmpDir, spec.TmpDir)
+	}
+	if spec.SocketBindDir != "" {
+		args = append(args, "--bind", spec.SocketBindDir, "/sandbox-sock")
+	}
+	if spec.OutputBindDir != "" {
+		args = append(args, "--bind", spec.OutputBindDir, "/sandbox-out")
 	}
 
 	shimArgs := cmd.Args
@@ -176,6 +223,54 @@ func wrapCmdWithBwrap(cmd *exec.Cmd, spec shimSpec) error {
 	cmd.Path = bwrapBin
 	cmd.Args = args
 	return nil
+}
+
+// toolchainBindSource returns the host-side directory to bind at the stable
+// ToolchainDir path inside bwrap. Node toolchains use an atomic symlink from
+// toolchains/nodejs to toolchains/nodejs-revisions/<revision>; binding the
+// symlink itself leaves its target unavailable in bwrap.
+func toolchainBindSource(toolchainDir string) (string, error) {
+	toolchainDir = filepath.Clean(toolchainDir)
+	info, err := os.Lstat(toolchainDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		if !info.IsDir() {
+			return "", fmt.Errorf("toolchain path is not a directory")
+		}
+		return toolchainDir, nil
+	}
+
+	root, err := filepath.EvalSymlinks(filepath.Dir(toolchainDir))
+	if err != nil {
+		return "", fmt.Errorf("resolve toolchain root: %w", err)
+	}
+	source, err := filepath.EvalSymlinks(toolchainDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve toolchain link: %w", err)
+	}
+	info, err = os.Stat(source)
+	if err != nil {
+		return "", fmt.Errorf("stat toolchain target: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("toolchain target is not a directory")
+	}
+	rel, err := filepath.Rel(root, source)
+	if err != nil {
+		return "", fmt.Errorf("check toolchain target: %w", err)
+	}
+	if rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("toolchain target escapes managed toolchain root")
+	}
+	if filepath.Base(toolchainDir) == "nodejs" && filepath.Dir(rel) != "nodejs-revisions" {
+		return "", fmt.Errorf("node.js toolchain target is outside nodejs-revisions")
+	}
+	return source, nil
 }
 
 func execTarget(target string, args []string, env []string) error {
@@ -242,6 +337,14 @@ func applyLandlockSelf(spec shimSpec) error {
 	}
 	if spec.TmpDir != "" {
 		addRWDir(spec.TmpDir)
+	}
+	if spec.SocketBindDir != "" {
+		addRWDir(spec.SocketBindDir)
+		addRWDir("/sandbox-sock")
+	}
+	if spec.OutputBindDir != "" {
+		addRWDir(spec.OutputBindDir)
+		addRWDir("/sandbox-out")
 	}
 	if len(rwDirs) == 0 {
 		// Fallback for tests without explicit WorkDir: still protect sensitive home/system roots while allowing OS temp.

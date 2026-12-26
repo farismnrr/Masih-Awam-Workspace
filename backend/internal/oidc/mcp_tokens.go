@@ -2,177 +2,253 @@ package oidc
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
-	"net/url"
-	"os"
+	"io"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/domain"
+	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/security"
 )
 
-// MCPClientRepo is an optional extension of Repository implemented by store.Repo.
-type MCPClientRepo interface {
-	CreateClient(ctx context.Context, c *domain.Client) error
+const (
+	// MCPTokenTTL defines the 1-day (24h) lifetime for generated MCP Bearer tokens.
+	MCPTokenTTL    = 24 * time.Hour
+	MCPTokenPrefix = "mawam_mcp_"
+)
+
+// ActiveMCPToken represents an unsealed, active MCP Bearer token for display in Workspace Settings.
+type ActiveMCPToken struct {
+	ID              string     `json:"id"`
+	Token           string     `json:"token"`
+	AllowedProjects []string   `json:"allowedProjects,omitempty"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	ExpiresAt       time.Time  `json:"expiresAt"`
+	LastUsedAt      *time.Time `json:"lastUsedAt,omitempty"`
 }
 
-// OAuthAuthorizationServerMetadata returns RFC 8414 metadata for MCP OAuth 2.1 clients,
-// advertising PKCE S256 and loopback Dynamic Client Registration without altering OIDC discovery.
-func (s *Service) OAuthAuthorizationServerMetadata() map[string]any {
-	doc := s.Discovery()
-	doc["registration_endpoint"] = s.opt.Issuer + "/oauth/register"
-	doc["token_endpoint_auth_methods_supported"] = []string{"none", "client_secret_basic", "client_secret_post"}
-	doc["code_challenge_methods_supported"] = []string{"S256"}
-	return doc
+// MCPCredentialSummary describes an active, non-secret agent MCP credential eligible for project grants.
+type MCPCredentialSummary struct {
+	CredentialID    string     `json:"credentialId"`
+	TokenID         string     `json:"tokenId"`
+	Label           string     `json:"label"`
+	Scope           string     `json:"scope"` // "project" | "owner_wide"
+	AllowedProjects []string   `json:"allowedProjects,omitempty"`
+	CreatedAt       time.Time  `json:"createdAt"`
+	ExpiresAt       time.Time  `json:"expiresAt"`
+	LastUsedAt      *time.Time `json:"lastUsedAt,omitempty"`
 }
 
-// RegisterMCPClient registers a public PKCE-only OAuth 2.1 client restricted to loopback
-// HTTP callbacks (RFC 8252) or native app custom URI schemes.
-func (s *Service) RegisterMCPClient(ctx context.Context, name string, redirectURIs []string) (*domain.Client, error) {
-	r, ok := s.repo.(MCPClientRepo)
-	if !ok {
-		return nil, errors.New("mcp client registration unavailable")
+func sealMCPToken(key [32]byte, plaintext string) (string, error) {
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return "", err
 	}
-	if len(redirectURIs) == 0 || len(redirectURIs) > 10 {
-		return nil, errors.New("redirect_uris must contain 1 to 10 entries")
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
 	}
-	cleaned := make([]string, 0, len(redirectURIs))
-	for _, raw := range redirectURIs {
-		trimmed := strings.TrimSpace(raw)
-		if !isAllowedMCPRedirectURI(trimmed) {
-			return nil, errors.New("redirect_uris must use http://127.0.0.1, http://localhost, http://[::1], a native app scheme, or an allowlisted HTTPS MCP client callback")
-		}
-		cleaned = append(cleaned, trimmed)
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
 	}
-	label := strings.TrimSpace(name)
-	if label == "" {
-		label = "MCP Client"
+	ct := aead.Seal(nonce, nonce, []byte(plaintext), nil)
+	return base64.RawURLEncoding.EncodeToString(ct), nil
+}
+
+func openMCPToken(key [32]byte, sealed string) (string, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(sealed)
+	if err != nil {
+		return "", err
 	}
-	if len(label) > 120 {
-		label = label[:120]
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return "", err
 	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	ns := aead.NonceSize()
+	if len(raw) < ns {
+		return "", errors.New("ciphertext too short")
+	}
+	pt, err := aead.Open(nil, raw[:ns], raw[ns:], nil)
+	if err != nil {
+		return "", err
+	}
+	return string(pt), nil
+}
+
+// GetActiveMCPToken returns the user's current non-revoked, non-expired MCP Bearer token, if any.
+func (s *Service) GetActiveMCPToken(ctx context.Context, userID string) (*ActiveMCPToken, error) {
 	now := s.opt.Now()
-	client := &domain.Client{
-		ID:           "mcp_" + uuid.NewString(),
-		Name:         label,
-		SecretHash:   "",
-		RedirectURIs: cleaned,
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}
-	if err := r.CreateClient(ctx, client); err != nil {
+	row, err := s.repo.ActiveMCPTokenByUser(ctx, userID, now)
+	if err != nil {
 		return nil, err
 	}
-	return client, nil
+	if row.RevokedAt != nil || !now.Before(row.ExpiresAt) {
+		return nil, domain.ErrNotFound
+	}
+	token, err := openMCPToken(s.keys.SealKey(), row.EncryptedToken)
+	if err != nil {
+		return nil, domain.ErrNotFound
+	}
+	return &ActiveMCPToken{
+		ID:              row.ID,
+		Token:           token,
+		AllowedProjects: row.AllowedProjects,
+		CreatedAt:       row.CreatedAt,
+		ExpiresAt:       row.ExpiresAt,
+		LastUsedAt:      row.LastUsedAt,
+	}, nil
 }
 
-func isAllowedMCPRedirectURI(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Fragment != "" {
-		return false
+// ListProjectMCPCredentials returns non-secret metadata for active MCP credentials owned by userID that can access projectID.
+func (s *Service) ListProjectMCPCredentials(ctx context.Context, userID, projectID string) ([]MCPCredentialSummary, error) {
+	now := s.opt.Now()
+	rows, err := s.repo.ListActiveMCPTokensByUser(ctx, userID, now)
+	if err != nil {
+		return nil, err
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme == "http" {
-		host := strings.ToLower(u.Hostname())
-		return host == "127.0.0.1" || host == "localhost" || host == "::1"
-	}
-	if scheme == "https" {
-		return isAllowedTrustedHTTPSRedirect(u)
-	}
-	switch scheme {
-	case "javascript", "data", "vbscript", "file", "ftp", "ftps", "ws", "wss", "blob", "about", "filesystem", "mailto", "tel":
-		return false
-	}
-	if len(scheme) < 2 || scheme[0] < 'a' || scheme[0] > 'z' {
-		return false
-	}
-	for i := 1; i < len(scheme); i++ {
-		c := scheme[i]
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '+' && c != '-' && c != '.' {
-			return false
+	out := make([]MCPCredentialSummary, 0, len(rows))
+	for _, row := range rows {
+		if row.RevokedAt != nil || !now.Before(row.ExpiresAt) {
+			continue
 		}
-	}
-	return u.Host != "" || u.Path != ""
-}
-
-var trustedHTTPSMCPRedirects = map[string][]string{
-	// Google Antigravity (CLI, IDE, Remote Agents)
-	"antigravity.google":     {"/oauth-callback", "/oauth/callback"},
-	"antigravity.google.com": {"/oauth/callback", "/oauth-callback"},
-	"antigravity.com":        {"/oauth/callback", "/oauth-callback"},
-	// Anthropic Claude (claude.ai, Claude Desktop, Claude Code)
-	"claude.ai":  {"/api/mcp/auth_callback"},
-	"claude.com": {"/api/mcp/auth_callback"},
-	// OpenAI ChatGPT / Codex
-	"chatgpt.com":         {"/connector_platform_oauth_redirect"},
-	"platform.openai.com": {"/mcp/oauth/callback"},
-	// VS Code & GitHub Copilot
-	"vscode.dev":          {"/redirect"},
-	"insiders.vscode.dev": {"/redirect"},
-	// Cursor
-	"cursor.com":     {"/agents/mcp/oauth/callback"},
-	"www.cursor.com": {"/agents/mcp/oauth/callback"},
-	// Windsurf (Codeium) & Kilo Code
-	"windsurf.com":     {"/oauth/callback", "/mcp/oauth/callback"},
-	"www.windsurf.com": {"/oauth/callback", "/mcp/oauth/callback"},
-	"kilocode.ai":      {"/oauth/callback", "/api/mcp/callback"},
-	"app.kilocode.ai":  {"/oauth/callback", "/api/mcp/callback"},
-	// Global self-hosted / open agent platforms
-	"cloud.dify.ai": {"/oauth/callback", "/console/api/mcp/oauth/callback"},
-	"lobechat.com":  {"/oauth/callback", "/api/mcp/callback"},
-}
-
-var standardHarnessCallbackPaths = []string{
-	"/oauth/callback",
-	"/oauth-callback",
-	"/api/mcp/auth_callback",
-	"/api/mcp/callback",
-	"/mcp/oauth/callback",
-	"/auth/callback",
-	"/callback",
-}
-
-var chinaAndGlobalHarnessHosts = []string{
-	// ByteDance Trae & Coze
-	"trae.ai", "www.trae.ai", "trae.com.cn",
-	"coze.com", "www.coze.com", "coze.cn", "www.coze.cn",
-	// MiniMax
-	"minimaxi.com", "agent.minimaxi.com", "minimax.io", "agent.minimax.io",
-	// DeepSeek
-	"deepseek.com", "chat.deepseek.com", "platform.deepseek.com",
-	// Alibaba Qwen / Tongyi / ModelScope
-	"qwen.ai", "chat.qwen.ai", "tongyi.aliyun.com", "modelscope.cn",
-	// Moonshot Kimi
-	"kimi.moonshot.cn", "kimi.ai", "kimi.com",
-	// Zhipu GLM / Z.ai
-	"chatglm.cn", "bigmodel.cn", "z.ai",
-}
-
-func isAllowedTrustedHTTPSRedirect(u *url.URL) bool {
-	if u.User != nil || u.Port() != "" || strings.Contains(u.Path, "..") {
-		return false
-	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if paths, ok := trustedHTTPSMCPRedirects[host]; ok {
-		if slices.Contains(paths, u.Path) {
-			return true
-		}
-	}
-	if host == "chatgpt.com" && strings.HasPrefix(u.Path, "/connector/oauth/") {
-		suffix := strings.TrimPrefix(u.Path, "/connector/oauth/")
-		return suffix != "" && !strings.Contains(suffix, "/")
-	}
-	if slices.Contains(chinaAndGlobalHarnessHosts, host) && slices.Contains(standardHarnessCallbackPaths, u.Path) {
-		return true
-	}
-	if extra := strings.TrimSpace(os.Getenv("MAWAM_MCP_ALLOWED_REDIRECT_HOSTS")); extra != "" && u.Path != "" && u.Path != "/" {
-		for _, item := range strings.Split(extra, ",") {
-			if strings.ToLower(strings.TrimSpace(item)) == host {
-				return true
+		scope := "owner_wide"
+		if len(row.AllowedProjects) > 0 {
+			if !slices.Contains(row.AllowedProjects, projectID) {
+				continue
 			}
+			scope = "project"
 		}
+		shortID := row.ID
+		if len(shortID) > 8 {
+			shortID = shortID[:8]
+		}
+		out = append(out, MCPCredentialSummary{
+			CredentialID:    "mcp:" + row.ID,
+			TokenID:         row.ID,
+			Label:           "MCP Token " + shortID + " (" + scope + ")",
+			Scope:           scope,
+			AllowedProjects: row.AllowedProjects,
+			CreatedAt:       row.CreatedAt,
+			ExpiresAt:       row.ExpiresAt,
+			LastUsedAt:      row.LastUsedAt,
+		})
 	}
-	return false
+	return out, nil
+}
+
+// CreateScopedMCPToken mints a new 24h MCP Bearer token restricted to allowedProjects (or owner-wide if empty).
+func (s *Service) CreateScopedMCPToken(ctx context.Context, userID string, allowedProjects []string) (*ActiveMCPToken, error) {
+	if strings.TrimSpace(userID) == "" {
+		return nil, errors.New("user id is required")
+	}
+	var cleanAllowed []string
+	for _, pid := range allowedProjects {
+		trimmed := strings.TrimSpace(pid)
+		if !domain.ValidProjectID(trimmed) {
+			return nil, domain.ErrInvalidProject
+		}
+		cleanAllowed = append(cleanAllowed, trimmed)
+	}
+	rnd := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, rnd); err != nil {
+		return nil, err
+	}
+	rawToken := MCPTokenPrefix + base64.RawURLEncoding.EncodeToString(rnd)
+	sealed, err := sealMCPToken(s.keys.SealKey(), rawToken)
+	if err != nil {
+		return nil, err
+	}
+	now := s.opt.Now()
+	row := &domain.MCPToken{
+		ID:              uuid.NewString(),
+		UserID:          userID,
+		TokenHash:       security.HashToken(rawToken),
+		EncryptedToken:  sealed,
+		AllowedProjects: cleanAllowed,
+		CreatedAt:       now,
+		ExpiresAt:       now.Add(MCPTokenTTL),
+	}
+	if err := s.repo.CreateMCPToken(ctx, row); err != nil {
+		return nil, err
+	}
+	return &ActiveMCPToken{
+		ID:              row.ID,
+		Token:           rawToken,
+		AllowedProjects: cleanAllowed,
+		CreatedAt:       row.CreatedAt,
+		ExpiresAt:       row.ExpiresAt,
+	}, nil
+}
+
+// EnsureActiveMCPToken returns the user's existing active 24h Bearer token, or mints a new one if none exists.
+func (s *Service) EnsureActiveMCPToken(ctx context.Context, userID string) (*ActiveMCPToken, error) {
+	if existing, err := s.GetActiveMCPToken(ctx, userID); err == nil {
+		return existing, nil
+	}
+	if strings.TrimSpace(userID) == "" {
+		return nil, errors.New("user id is required")
+	}
+	rnd := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, rnd); err != nil {
+		return nil, err
+	}
+	rawToken := MCPTokenPrefix + base64.RawURLEncoding.EncodeToString(rnd)
+	sealed, err := sealMCPToken(s.keys.SealKey(), rawToken)
+	if err != nil {
+		return nil, err
+	}
+	now := s.opt.Now()
+	row := &domain.MCPToken{
+		ID:             uuid.NewString(),
+		UserID:         userID,
+		TokenHash:      security.HashToken(rawToken),
+		EncryptedToken: sealed,
+		CreatedAt:      now,
+		ExpiresAt:      now.Add(MCPTokenTTL),
+	}
+	if err := s.repo.CreateMCPToken(ctx, row); err != nil {
+		return nil, err
+	}
+	return &ActiveMCPToken{
+		ID:        row.ID,
+		Token:     rawToken,
+		CreatedAt: row.CreatedAt,
+		ExpiresAt: row.ExpiresAt,
+	}, nil
+}
+
+// RevokeMCPTokens revokes all active MCP Bearer tokens for the given user.
+func (s *Service) RevokeMCPTokens(ctx context.Context, userID string) error {
+	_, err := s.repo.RevokeUserMCPTokens(ctx, userID, s.opt.Now())
+	return err
+}
+
+// AuthenticateMCPToken verifies a raw MCP Bearer token and updates its last-used timestamp.
+func (s *Service) AuthenticateMCPToken(ctx context.Context, rawToken string) (*domain.MCPToken, error) {
+	trimmed := strings.TrimSpace(rawToken)
+	if !strings.HasPrefix(trimmed, MCPTokenPrefix) {
+		return nil, domain.ErrInvalidCredentials
+	}
+	tok, err := s.repo.MCPTokenByHash(ctx, security.HashToken(trimmed))
+	if err != nil {
+		return nil, domain.ErrInvalidCredentials
+	}
+	now := s.opt.Now()
+	if tok.RevokedAt != nil || !now.Before(tok.ExpiresAt) {
+		return nil, domain.ErrInvalidCredentials
+	}
+	_ = s.repo.TouchMCPTokenLastUsed(ctx, tok.ID, now)
+	return tok, nil
 }

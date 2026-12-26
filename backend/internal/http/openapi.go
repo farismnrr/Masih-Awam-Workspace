@@ -60,6 +60,12 @@ func buildOpenAPIDocument() map[string]any {
 	for k, v := range openapiPathsRuntimeAndAI() {
 		paths[k] = v
 	}
+	for k, v := range openapiPathsIDE() {
+		paths[k] = v
+	}
+	for k, v := range openapiPathsGitHub() {
+		paths[k] = v
+	}
 	applyStandardOpenAPIErrors(paths)
 	return map[string]any{
 		"openapi": "3.1.0",
@@ -81,6 +87,7 @@ func buildOpenAPIDocument() map[string]any {
 			{"name": "Database", "description": "Per-project database connections, migrations, data explorer, and SQL console."},
 			{"name": "Codegen & Runtime", "description": "1-Click Publish, code generation, test runner, live runtime proxy, and video rendering."},
 			{"name": "MCP", "description": "Model Context Protocol Streamable HTTP transport for AI coding agents."},
+			{"name": "GitHub", "description": "Per-user GitHub App OAuth, repository import, and shared source control."},
 		},
 		"components": map[string]any{
 			"securitySchemes": map[string]any{
@@ -88,7 +95,7 @@ func buildOpenAPIDocument() map[string]any {
 					"type":        "apiKey",
 					"in":          "cookie",
 					"name":        sessionCookie,
-					"description": "HttpOnly session cookie set after signing in at /api/login or /oidc/login.",
+					"description": "HttpOnly sealed BFF session cookie set after signing in via Masih Awam Nexus OIDC SSO.",
 				},
 				"bearerAuth": map[string]any{
 					"type":         "http",

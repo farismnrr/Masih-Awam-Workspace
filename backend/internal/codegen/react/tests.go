@@ -44,13 +44,13 @@ func emitReactVitestTests(proj ir.IRProject, screens []generatedScreenMeta) []to
 	b.WriteString(ir.GeneratedHeader)
 	b.WriteString("import { createElement } from \"react\";\n")
 	b.WriteString("import { renderToString } from \"react-dom/server\";\n")
-	b.WriteString("import { writeFileSync } from \"node:fs\";\n")
+	b.WriteString("import { mkdirSync, renameSync, writeFileSync } from \"node:fs\";\n")
 	b.WriteString("import { afterAll, beforeEach, describe, expect, it } from \"vitest\";\n")
 	if hasCases {
 		b.WriteString("import { runActionIsolated } from \"../src/shared/runtime/headless\";\n")
 	}
 	b.WriteString("import { MODEL } from \"../src/model\";\n")
-	b.WriteString("import { SCREENS } from \"../src/pages\";\n")
+	b.WriteString("import { SCREENS } from \"../src/" + screenDirectory(proj) + "\";\n")
 	b.WriteString("import { ENV_DEFAULTS, getEnv } from \"../src/shared/lib/env\";\n")
 	b.WriteString("import { runAction, setFlowProbe } from \"../src/shared/runtime/flow\";\n")
 	b.WriteString("import { type Runtime, RuntimeProvider, ScreenView } from \"../src/shared/runtime/render\";\n")

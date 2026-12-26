@@ -58,10 +58,11 @@ export async function viewAppApi(projectId: string): Promise<{ ok: true } | { ok
   return { ok: true };
 }
 
-export async function getRuntimeStatusApi(projectId: string): Promise<RuntimeStatus | null> {
+export async function getRuntimeStatusApi(projectId: string, signal?: AbortSignal): Promise<RuntimeStatus | null> {
   try {
     const res = await fetch(`/api/v1/projects/${encodeURIComponent(projectId)}/runtime/status`, {
       cache: "no-store",
+      signal,
     });
     if (!res.ok) return null;
     return (await res.json()) as RuntimeStatus;
@@ -70,9 +71,9 @@ export async function getRuntimeStatusApi(projectId: string): Promise<RuntimeSta
   }
 }
 
-export async function listRuntimeStatusesApi(): Promise<RuntimeStatus[]> {
+export async function listRuntimeStatusesApi(signal?: AbortSignal): Promise<RuntimeStatus[]> {
   try {
-    const res = await fetch("/api/v1/runtimes", { cache: "no-store" });
+    const res = await fetch("/api/v1/runtimes", { cache: "no-store", signal });
     if (!res.ok) return [];
     return (await res.json()) as RuntimeStatus[];
   } catch {
@@ -123,7 +124,14 @@ export async function runAppApi(
   if (!saved.ok) return { ok: false, message: saved.message || "Could not save the project." };
   const built = await runCodegenApi(projectId);
   if (!built.ok) return { ok: false, code: built.code, message: built.message };
-  if (!built.artifact.ok) {
+  if (built.artifact.stale) {
+    return {
+      ok: false,
+      artifact: built.artifact,
+      message: "Project changed during verification. The completed build was saved as historical only; publish again to run the latest revision.",
+    };
+  }
+  if (!built.artifact.ok || built.artifact.verified === false || built.artifact.publishReady === false) {
     const failed = built.artifact.steps?.find((step) => !step.ok);
     return {
       ok: false,

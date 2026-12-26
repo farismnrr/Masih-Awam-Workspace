@@ -86,8 +86,35 @@ func (f *fakeSandbox) Readiness(context.Context) (toolchain.ReadinessStatus, err
 func (f *fakeSandbox) InstallToolchain(_ context.Context, stack string, profiles ...string) (toolchain.Item, error) {
 	return toolchain.Item{Stack: stack, Name: "Node.js 26", Bundled: "26.14.0", Installed: "26.14.0", Profiles: profiles, Tools: []string{"node", "biome", "tsc", "vitest"}}, f.err
 }
-func (f *fakeSandbox) VerifyToolchain(_ context.Context, _ string, files []toolchain.File, _ []string) (toolchain.VerifyResult, error) {
-	return toolchain.VerifyResult{OK: true, Files: files}, f.err
+func (f *fakeSandbox) VerifyToolchain(_ context.Context, _ string, files []toolchain.File, routes []string) (toolchain.VerifyResult, error) {
+	var browser *toolchain.BrowserCheck
+	steps := []toolchain.VerifyStep{
+		{ID: "lint", Name: "Biome Format & Lint", OK: true},
+		{ID: "typecheck", Name: "TypeScript Typecheck", OK: true},
+		{ID: "tests", Name: "Vitest Unit Tests", OK: true},
+		{ID: "build", Name: "Production Build", OK: true},
+		{ID: "audit", Name: "Dependency Security Audit", OK: true},
+	}
+	if len(routes) > 0 {
+		browser = &toolchain.BrowserCheck{OK: true, Viewports: []string{"1440x900", "390x844"}, Routes: routes}
+		steps = append(steps, toolchain.VerifyStep{ID: "browser", Name: "Playwright Browser Check", OK: true})
+	}
+	return toolchain.VerifyResult{
+		OK:      true,
+		Files:   files,
+		Steps:   steps,
+		Browser: browser,
+		Audit:   &toolchain.DependencyAuditReport{OK: true},
+		Cases: []toolchain.TestCaseOutcome{
+			{SuiteID: "su-home", CaseID: "c-1", Status: "passed"},
+			{SuiteID: "su-act", CaseID: "c-2", Status: "passed"},
+		},
+		Coverage: &toolchain.FlowCoverageRun{
+			Nodes:          map[string][]string{"act-init": {"n-1", "n-msg", "n-2"}},
+			Assertions:     2,
+			CaseAssertions: map[string]int{"c-1": 1, "c-2": 1},
+		},
+	}, f.err
 }
 func (f *fakeSandbox) RunToolchainTests(_ context.Context, _ string, _ []toolchain.File, _ string) (toolchain.TestRunResult, error) {
 	return toolchain.TestRunResult{OK: true, Cases: []toolchain.TestCaseOutcome{}}, f.err
@@ -124,9 +151,16 @@ func newSandboxEnv(t *testing.T) (*env, *fakeSandbox) {
 
 func (e *env) signedIn() {
 	e.t.Helper()
-	if r := e.apiCall("POST", "/api/v1/login", loginBody(configEmail, configPassword), nil); r.StatusCode != 204 {
-		e.t.Fatalf("login: %d", r.StatusCode)
+	ctx := context.Background()
+	user, err := e.svc.Authenticate(ctx, configEmail, configPassword)
+	if err != nil {
+		e.t.Fatalf("signedIn authenticate: %v", err)
 	}
+	raw, _, err := e.svc.CreateSession(ctx, user.ID)
+	if err != nil {
+		e.t.Fatalf("signedIn create session: %v", err)
+	}
+	e.jar["mawam_session"] = raw
 }
 
 func (e *env) post(path, body string, hdr map[string]string) (int, map[string]any) {

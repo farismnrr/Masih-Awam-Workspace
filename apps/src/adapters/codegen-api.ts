@@ -35,16 +35,50 @@ export interface CodegenSyncReport {
   unchanged: number;
 }
 
+export interface CodegenCheckResult {
+  id: string;
+  name: string;
+  status: "passed" | "failed" | "skipped" | "unavailable" | "not_applicable";
+  required: boolean;
+  detail?: string;
+}
+
+export interface CodegenSnapshot {
+  projectId: string;
+  projectVersion?: number;
+  modelDigest: string;
+  dependencyDigests?: Record<string, string>;
+  snapshotDigest: string;
+  kind: string;
+  stack: string;
+  framework: string;
+  capturedAt: string;
+}
+
 export interface CodegenArtifact {
   ok: boolean;
+  generated?: boolean;
+  verified?: boolean;
+  publishReady?: boolean;
+  stale?: boolean;
+  verificationStatus?: string;
+  artifactState?: string;
+  generationId?: string;
+  artifactDigest?: string;
+  snapshot?: CodegenSnapshot;
   stack: string;
   framework: string;
   steps: CodegenStep[];
+  checks?: CodegenCheckResult[];
   files: CodegenFile[];
   sync?: CodegenSyncReport;
   hasZip: boolean;
   generatedAt: string;
   message?: string;
+  coveragePercent?: number;
+  coverageWarning?: string;
+  browserErrors?: string[];
+  verification_receipt?: Record<string, unknown>;
 }
 
 export type CodegenRunResult =
@@ -55,9 +89,9 @@ export type FetchToolchainsResult =
   | { ok: true; items: ToolchainItem[] }
   | { ok: false; message: string };
 
-export async function fetchToolchainsApi(): Promise<FetchToolchainsResult> {
+export async function fetchToolchainsApi(signal?: AbortSignal): Promise<FetchToolchainsResult> {
   try {
-    const res = await fetch("/api/v1/toolchains", { cache: "no-store" });
+    const res = await fetch("/api/v1/toolchains", { cache: "no-store", signal });
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { message?: string; detail?: string; error?: string };
       return {

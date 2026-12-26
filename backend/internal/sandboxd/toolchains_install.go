@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -106,12 +107,54 @@ func buildNpmInstallEnv(runtimeBinDir, homeDir, cacheDir string, ignoreScripts b
 		"PATH=" + runtimeBinDir + ":/usr/local/bin:/usr/bin:/bin",
 		"HOME=" + homeDir,
 		"NPM_CONFIG_CACHE=" + cacheDir,
+		"NPM_CONFIG_STRICT_SSL=true",
 		"NO_COLOR=1",
 	}
 	if ignoreScripts {
 		env = append(env, "NPM_CONFIG_IGNORE_SCRIPTS=true")
+		// npm downloads run in this isolated installer process, so only the trusted
+		// daemon's proxy settings are forwarded. Authenticated proxies are rejected.
+		if p, err := toolchainProxyForURL(mustToolchainURL("https://registry.npmjs.org/")); err == nil && p != nil {
+			env = append(env, "HTTPS_PROXY="+p.String(), "https_proxy="+p.String())
+		}
+		for _, key := range []string{"NO_PROXY", "no_proxy"} {
+			if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+				env = append(env, key+"="+value)
+			}
+		}
+	}
+	for _, key := range []string{"SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "NPM_CONFIG_CAFILE"} {
+		value := strings.TrimSpace(os.Getenv(key))
+		if value == "" {
+			continue
+		}
+		if st, err := os.Stat(value); err == nil && st.Mode().IsRegular() && filepath.IsAbs(value) {
+			env = append(env, key+"="+value)
+		}
 	}
 	return env
+}
+
+func mustToolchainURL(raw string) *url.URL { u, _ := url.Parse(raw); return u }
+
+func trustedNpmCAReadPaths() []string {
+	var paths []string
+	for _, key := range []string{"SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "NPM_CONFIG_CAFILE"} {
+		p := strings.TrimSpace(os.Getenv(key))
+		if !filepath.IsAbs(p) {
+			continue
+		}
+		st, err := os.Stat(p)
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if strings.HasPrefix(clean, "/etc/") || clean == "/etc" || strings.HasPrefix(clean, "/usr/") || clean == "/usr" {
+			continue
+		}
+		paths = append(paths, clean)
+	}
+	return paths
 }
 
 // toolchainInstallLimits gives npm ci enough file-size and memory headroom to extract large
@@ -136,10 +179,11 @@ func applyNpmInstallIsolation(workDir, cacheDir, runtimeDir string, cmd *exec.Cm
 		return nil, fmt.Errorf("%w: WORKLOAD_REQUIRE_OS_SANDBOX=true requires bwrap, Linux Landlock, or macOS sandbox-exec (active driver: %s)", ErrToolchainIsolationRequired, caps.ActiveDriver)
 	}
 	cleanup, err := prepareIsolatedWorkloadWithOptions("toolchain-npm-install", workDir, cmd, SandboxOptions{
-		ToolchainDir: runtimeDir,
-		TmpDir:       cacheDir,
-		IsolateNet:   false,
-		Limits:       toolchainInstallLimits(),
+		ToolchainDir:   runtimeDir,
+		TmpDir:         cacheDir,
+		IsolateNet:     false,
+		ExtraReadPaths: trustedNpmCAReadPaths(),
+		Limits:         toolchainInstallLimits(),
 	})
 	if err != nil {
 		if strictRequired || !caps.StrictReady() {
@@ -473,6 +517,65 @@ func (s *ToolchainStore) lookupLockfile(profiles []string) ([]byte, error) {
 		return s.lockfileLookupFunc(profiles)
 	}
 	return toolchain.LockfileForProfiles(profiles)
+}
+
+func defaultLookupLatestVersion(ctx context.Context, stack string) (string, error) {
+	lookupCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	client := newToolchainHTTPClient(4 * time.Second)
+
+	switch stack {
+	case "nodejs":
+		req, err := http.NewRequestWithContext(lookupCtx, http.MethodGet, "https://nodejs.org/dist/index.json", nil)
+		if err != nil {
+			return "", err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("nodejs index status %d", resp.StatusCode)
+		}
+		var releases []struct {
+			Version string `json:"version"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&releases); err != nil {
+			return "", err
+		}
+		for _, r := range releases {
+			if strings.HasPrefix(r.Version, "v26.") {
+				return strings.TrimPrefix(r.Version, "v"), nil
+			}
+		}
+		return "", fmt.Errorf("no v26.x release found")
+	case "video":
+		req, err := http.NewRequestWithContext(lookupCtx, http.MethodGet, "https://registry.npmjs.org/remotion/latest", nil)
+		if err != nil {
+			return "", err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("npm registry status %d", resp.StatusCode)
+		}
+		var pkg struct {
+			Version string `json:"version"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&pkg); err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(pkg.Version) == "" {
+			return "", fmt.Errorf("empty remotion version")
+		}
+		return strings.TrimSpace(pkg.Version), nil
+	default:
+		return "", fmt.Errorf("no upstream lookup for %s", stack)
+	}
 }
 
 // installNodeDeps installs npm dependencies into stagingDir strictly using the shipped reviewed

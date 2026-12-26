@@ -5,17 +5,25 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/domain"
+	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/execbroker"
+	githubsvc "github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/github"
+	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/sourcefiles"
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/studio"
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/toolchain"
 )
+
+// atomicProjectStore is optionally implemented by stores (such as *store.FileProjectStore)
+// that serialize read-modify-write mutations under an exclusive cross-process lock.
+type atomicProjectStore interface {
+	MutateProject(ctx context.Context, id string, expectedVersion *int64, fn func(current domain.Project) (domain.Project, error)) (domain.Project, int64, error)
+}
 
 // ProjectStore defines the persistence operations required by the MCP server.
 type ProjectStore interface {
@@ -65,15 +73,22 @@ type PublishStep struct {
 
 // PublishResult holds the outcome of running the real 1-Click Publish pipeline for a project.
 type PublishResult struct {
-	OK                  bool          `json:"ok"`
-	Verified            bool          `json:"verified"`
-	VerificationStatus  string        `json:"verificationStatus"`
-	GeneratedFilesCount int           `json:"generatedFilesCount"`
-	CoveragePercent     float64       `json:"coveragePercent"`
-	CoverageWarning     string        `json:"coverageWarning,omitempty"`
-	Steps               []PublishStep `json:"steps,omitempty"`
-	BrowserErrors       []string      `json:"browserErrors,omitempty"`
-	Message             string        `json:"message,omitempty"`
+	OK                  bool                 `json:"ok"`
+	Verified            bool                 `json:"verified"`
+	PublishReady        bool                 `json:"publishReady"`
+	Stale               bool                 `json:"stale,omitempty"`
+	VerificationStatus  string               `json:"verificationStatus"`
+	SnapshotDigest      string               `json:"snapshotDigest,omitempty"`
+	ArtifactDigest      string               `json:"artifactDigest,omitempty"`
+	GeneratedFilesCount int                  `json:"generatedFilesCount"`
+	CoveragePercent     float64              `json:"coveragePercent"`
+	CoverageWarning     string               `json:"coverageWarning,omitempty"`
+	Checks              []PublishCheckResult `json:"checks,omitempty"`
+	Steps               []PublishStep        `json:"steps,omitempty"`
+	BrowserErrors       []string             `json:"browserErrors,omitempty"`
+	Diagnostics         []studio.Diagnostic  `json:"diagnostics,omitempty"`
+	MissingAssets       []string             `json:"missingAssets,omitempty"`
+	Message             string               `json:"message,omitempty"`
 }
 
 // PublishFunc runs codegen, sandbox verification, and artifact packaging for 1-Click Publish.
@@ -87,6 +102,16 @@ type Dependencies struct {
 	Projects            ProjectStore
 	Events              *studio.EventBus
 	ProjectsDir         string
+	SourceFiles         *sourcefiles.Service
+	ExecBroker          *execbroker.Broker
+	LSPManager          *execbroker.LSPManager
+	Grants              *execbroker.GrantStore
+	PreviewManager      *execbroker.PreviewManager
+	Annotations         *execbroker.AnnotationStore
+	MediaManager        *execbroker.MediaManager
+	VerifyService       *execbroker.VerifyService
+	GitHub              *githubsvc.Service
+	GitHubGrants        *execbroker.GitHubGrantStore
 	Version             string
 	Screenshot          ScreenshotFunc
 	ReferenceScreenshot ReferenceScreenshotFunc
@@ -171,10 +196,13 @@ type deleteProjectInput struct {
 const publishGateReminder = "MANDATORY BEFORE FINISHING: Run project_validate (0 errors, 0 warnings), project_verify_publish (publishReady=true, verified=true, coveragePercent>90, 0 vulnerabilities), and ui_preview_screenshot(fullPage=true) on desktop & mobile after your final edit."
 
 type mutationOutput struct {
-	ProjectID   string `json:"projectId"`
-	Version     int64  `json:"version"`
-	Status      string `json:"status"`
-	PublishGate string `json:"publishGate,omitempty"`
+	ProjectID       string              `json:"projectId"`
+	Version         int64               `json:"version"`
+	Status          string              `json:"status"`
+	PublishGate     string              `json:"publishGate,omitempty"`
+	DiagnosticCount int                 `json:"diagnosticCount,omitempty"`
+	WarningCount    int                 `json:"warningCount,omitempty"`
+	Diagnostics     []studio.Diagnostic `json:"diagnostics,omitempty"`
 }
 
 type validateOutput struct {
@@ -233,7 +261,9 @@ func registerResources(s *mcp.Server, deps Dependencies) {
 		}
 		summaries := make([]projectSummary, 0, len(items))
 		for _, p := range items {
-			summaries = append(summaries, summarizeProject(p))
+			if AuthorizeProject(ctx, &p) == nil {
+				summaries = append(summaries, summarizeProject(p))
+			}
 		}
 		return jsonResource(req.Params.URI, summaries)
 	})
@@ -273,6 +303,8 @@ func registerResources(s *mcp.Server, deps Dependencies) {
 	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return jsonResource(req.Params.URI, studio.StackCatalog())
 	})
+
+	registerExpressionCatalogResource(s)
 
 	s.AddResourceTemplate(&mcp.ResourceTemplate{
 		URITemplate: "workspace://projects/{id}/outline",
@@ -414,7 +446,9 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 		}
 		out := listProjectsOutput{Projects: make([]projectSummary, 0, len(items))}
 		for _, p := range items {
-			out.Projects = append(out.Projects, summarizeProject(p))
+			if AuthorizeProject(ctx, &p) == nil {
+				out.Projects = append(out.Projects, summarizeProject(p))
+			}
 		}
 		return nil, out, nil
 	})
@@ -422,19 +456,40 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "project_create",
 		Title:       "Create Project",
-		Description: "Create a new Workspace project (frontend, backend, fullstack, or database) with canonical initial state. Backend/fullstack projects default to SQLite unless external database settings are supplied.",
+		Description: "Create a new Workspace project (lowcode or highcode) with canonical initial state. Backend/fullstack Low-Code projects default to SQLite unless external database settings are supplied.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in studio.CreateProjectInput) (*mcp.CallToolResult, createProjectOutput, error) {
 		p, err := studio.CreateProjectDocument(in)
 		if err != nil {
 			return nil, createProjectOutput{}, actionableErr(err)
 		}
+		if scope, ok := AuthScopeFromContext(ctx); ok {
+			if scope.Restricted && !slices.Contains(scope.AllowedProjects, p.ID) {
+				return nil, createProjectOutput{}, ErrProjectAccessDenied
+			}
+			if scope.UserID != "" {
+				if doc, dErr := studio.ParseDocument(p.Data); dErr == nil {
+					doc["ownerId"] = scope.UserID
+					if encoded, mErr := json.Marshal(doc); mErr == nil {
+						p.Data = string(encoded)
+						p.OwnerID = scope.UserID
+					}
+				}
+			}
+		}
 		if err := deps.Projects.CreateProject(ctx, p); err != nil {
 			return nil, createProjectOutput{}, actionableErr(err)
 		}
+		if p.AuthoringMode == domain.AuthoringModeHighCode && deps.SourceFiles != nil {
+			_, _ = deps.SourceFiles.InitBlank(ctx, p.ID, p.Name, "mcp")
+		}
 		deps.Events.Publish(studio.ProjectEvent{Type: "project.updated", ProjectID: p.ID, Version: 1, Source: "mcp"})
+		next := "Call skills_route(task: <your user request>) FIRST, complete visual resource gathering (web search + web_reference_screenshot on 1-2 real references), confirm scope with the user unless already fully specified, and only then call ui_update_design_tokens or ui_upsert_screen."
+		if p.AuthoringMode == domain.AuthoringModeHighCode {
+			next = "Use source_list, source_read, source_search, source_apply_changeset, source_history, and source_revert to manage High-Code canonical source files."
+		}
 		return nil, createProjectOutput{
 			Project:          summarizeProject(*p),
-			NextRequiredStep: "Call skills_route(task: <your user request>) FIRST, complete visual resource gathering (web search + web_reference_screenshot on 1-2 real references), confirm scope with the user unless already fully specified, and only then call ui_update_design_tokens or ui_upsert_screen.",
+			NextRequiredStep: next,
 		}, nil
 	})
 
@@ -545,8 +600,8 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 		if !in.Confirm {
 			return nil, mutationOutput{}, actionableErr(studio.ErrConfirmationRequired)
 		}
-		if !domain.ValidProjectID(in.ProjectID) {
-			return nil, mutationOutput{}, actionableErr(domain.ErrInvalidProject)
+		if _, err := loadValidProject(ctx, deps.Projects, in.ProjectID); err != nil {
+			return nil, mutationOutput{}, actionableErr(err)
 		}
 		if err := deps.Projects.DeleteProject(ctx, in.ProjectID); err != nil {
 			return nil, mutationOutput{}, actionableErr(err)
@@ -600,46 +655,104 @@ func registerTools(s *mcp.Server, deps Dependencies) {
 	registerDependencyTools(s, deps)
 	registerTestTools(s, deps)
 	registerScreenshotTool(s, deps)
-	registerSkillsTools(s)
+	registerSkillsTools(s, deps)
+	registerSourceTools(s, deps)
+	registerGitHubTools(s, deps)
+	registerHandoffTools(s, deps)
+	registerExecTools(s, deps)
+	registerPreviewTools(s, deps)
+	registerSourceVerifyTools(s, deps)
 }
 
 func mutateProject(ctx context.Context, deps Dependencies, projectID string, expected *int64, fn func(doc map[string]any) error) (*mcp.CallToolResult, mutationOutput, error) {
-	p, err := loadValidProject(ctx, deps.Projects, projectID)
-	if err != nil {
-		return nil, mutationOutput{}, actionableErr(err)
+	if !domain.ValidProjectID(projectID) {
+		return nil, mutationOutput{}, actionableErr(domain.ErrInvalidProject)
 	}
-	doc, err := studio.ParseDocument(p.Data)
-	if err != nil {
-		return nil, mutationOutput{}, actionableErr(err)
+	var updatedID string
+	var nextVer int64
+	var draftDiags []studio.Diagnostic
+	var warnCount int
+
+	applyAndValidate := func(current domain.Project) (map[string]any, *domain.Project, error) {
+		doc, err := studio.ParseDocument(current.Data)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := fn(doc); err != nil {
+			return nil, nil, err
+		}
+		encoded, err := studio.EncodeProject(doc, current)
+		if err != nil {
+			return nil, nil, err
+		}
+		hard, draft, warns := studio.PartitionSaveDiagnostics(studio.ValidateProject(*encoded))
+		if len(hard) > 0 {
+			return nil, nil, studio.FormatHardValidationError(hard)
+		}
+		draftDiags, warnCount = draft, warns
+		return doc, encoded, nil
 	}
-	if err := fn(doc); err != nil {
-		return nil, mutationOutput{}, actionableErr(err)
+
+	if atomicStore, ok := deps.Projects.(atomicProjectStore); ok {
+		updated, ver, err := atomicStore.MutateProject(ctx, projectID, expected, func(current domain.Project) (domain.Project, error) {
+			if err := AuthorizeProject(ctx, &current); err != nil {
+				return domain.Project{}, err
+			}
+			_, encoded, err := applyAndValidate(current)
+			if err != nil {
+				return domain.Project{}, err
+			}
+			return *encoded, nil
+		})
+		if err != nil {
+			return nil, mutationOutput{}, actionableErr(err)
+		}
+		updatedID, nextVer = updated.ID, ver
+	} else {
+		p, err := deps.Projects.ProjectByID(ctx, projectID)
+		if err != nil {
+			return nil, mutationOutput{}, actionableErr(err)
+		}
+		if err := AuthorizeProject(ctx, p); err != nil {
+			return nil, mutationOutput{}, actionableErr(err)
+		}
+		doc, _, err := applyAndValidate(*p)
+		if err != nil {
+			return nil, mutationOutput{}, actionableErr(err)
+		}
+		if nextVer, err = studio.BumpVersion(doc, expected); err != nil {
+			return nil, mutationOutput{}, actionableErr(err)
+		}
+		updated, err := studio.EncodeProject(doc, *p)
+		if err != nil {
+			return nil, mutationOutput{}, actionableErr(err)
+		}
+		if err := deps.Projects.SaveProject(ctx, updated); err != nil {
+			return nil, mutationOutput{}, actionableErr(err)
+		}
+		updatedID = updated.ID
 	}
-	nextVer, err := studio.BumpVersion(doc, expected)
-	if err != nil {
-		return nil, mutationOutput{}, actionableErr(err)
+
+	deps.Events.Publish(studio.ProjectEvent{Type: "project.updated", ProjectID: updatedID, Version: nextVer, Source: "mcp"})
+	diagCount := len(draftDiags)
+	if len(draftDiags) > 25 {
+		draftDiags = draftDiags[:25]
 	}
-	updated, err := studio.EncodeProject(doc, *p)
-	if err != nil {
-		return nil, mutationOutput{}, actionableErr(err)
-	}
-	if err := deps.Projects.SaveProject(ctx, updated); err != nil {
-		return nil, mutationOutput{}, actionableErr(err)
-	}
-	deps.Events.Publish(studio.ProjectEvent{
-		Type:      "project.updated",
-		ProjectID: updated.ID,
-		Version:   nextVer,
-		Source:    "mcp",
-	})
-	return nil, mutationOutput{ProjectID: updated.ID, Version: nextVer, Status: "updated", PublishGate: publishGateReminder}, nil
+	return nil, mutationOutput{ProjectID: updatedID, Version: nextVer, Status: "updated", PublishGate: publishGateReminder, DiagnosticCount: diagCount, WarningCount: warnCount, Diagnostics: draftDiags}, nil
 }
 
 func loadValidProject(ctx context.Context, store ProjectStore, id string) (*domain.Project, error) {
 	if !domain.ValidProjectID(id) {
 		return nil, domain.ErrInvalidProject
 	}
-	return store.ProjectByID(ctx, id)
+	p, err := store.ProjectByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := AuthorizeProject(ctx, p); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 func summarizeProject(p domain.Project) projectSummary {
@@ -660,43 +773,4 @@ func parseProjectResourceURI(uri string) ([]string, bool) {
 		return nil, false
 	}
 	return strings.Split(rest, "/"), true
-}
-
-func jsonResource(uri string, payload any) (*mcp.ReadResourceResult, error) {
-	raw, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return &mcp.ReadResourceResult{
-		Contents: []*mcp.ResourceContents{{
-			URI:      uri,
-			MIMEType: "application/json",
-			Text:     string(raw),
-		}},
-	}, nil
-}
-
-func actionableErr(err error) error {
-	switch {
-	case errors.Is(err, domain.ErrInvalidProject):
-		return fmt.Errorf("invalid project input: check id format, non-empty name, and valid action/parameters")
-	case errors.Is(err, domain.ErrUnsupportedStack):
-		return fmt.Errorf("unsupported kind/stack/framework: read workspace://catalogs/stacks for valid combinations")
-	case errors.Is(err, domain.ErrConflict):
-		return fmt.Errorf("project already exists: choose a different project id")
-	case errors.Is(err, domain.ErrNotFound):
-		return fmt.Errorf("project not found: call project_list to inspect existing project IDs")
-	case errors.Is(err, studio.ErrElementNotFound):
-		return fmt.Errorf("element or folder not found: inspect workspace://projects/{id}/outline first")
-	case errors.Is(err, studio.ErrVersionConflict):
-		return fmt.Errorf("version conflict (OCC): re-read project_get_outline to get the latest version and retry")
-	case errors.Is(err, studio.ErrFolderDepthExceeded):
-		return fmt.Errorf("folder depth exceeds maximum of 2 levels: choose a top-level folder as parentId")
-	case errors.Is(err, studio.ErrConfirmationRequired):
-		return fmt.Errorf("destructive operation refused: pass confirm=true after obtaining explicit user confirmation")
-	case errors.Is(err, studio.ErrHardcodedColor):
-		return err
-	default:
-		return err
-	}
 }

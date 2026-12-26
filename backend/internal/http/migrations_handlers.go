@@ -12,8 +12,19 @@ import (
 
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/domain"
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/projectdb"
+	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/publish"
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/security"
+	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/studio"
 )
+
+func (s *server) withProjectCommitLock(ctx context.Context, projectID string, fn func() error) error {
+	if coord, ok := s.opt.Projects.(publish.ProjectLockCoordinator); ok {
+		return coord.WithProjectsCommitLock(ctx, []string{projectID}, func(_ map[string]*domain.Project) error {
+			return fn()
+		})
+	}
+	return fn()
+}
 
 // MigrationStore persists per-project 1-Click Publish migration journals.
 type MigrationStore interface {
@@ -343,7 +354,9 @@ func (s *server) publishProject(c *fiber.Ctx) error {
 				pendingChanges, _ := statementStats(pendingCheck.Statements)
 				if pendingChanges == 0 {
 					const reconciledSummary = "Reconciled after interrupted publish."
-					if err := s.opt.Migrations.FinalizeMigration(c.UserContext(), id, pending.ID, domain.MigrationApplied, reconciledSummary, "", ""); err != nil {
+					if err := s.withProjectCommitLock(c.UserContext(), id, func() error {
+						return s.opt.Migrations.FinalizeMigration(c.UserContext(), id, pending.ID, domain.MigrationApplied, reconciledSummary, "", "")
+					}); err != nil {
 						return err
 					}
 					pending.Status = domain.MigrationApplied
@@ -364,7 +377,9 @@ func (s *server) publishProject(c *fiber.Ctx) error {
 			}
 		} else if preview.OK && changes == 0 {
 			const reconciledSummary = "Reconciled after interrupted publish."
-			if err := s.opt.Migrations.FinalizeMigration(c.UserContext(), id, pending.ID, domain.MigrationApplied, reconciledSummary, "", ""); err != nil {
+			if err := s.withProjectCommitLock(c.UserContext(), id, func() error {
+				return s.opt.Migrations.FinalizeMigration(c.UserContext(), id, pending.ID, domain.MigrationApplied, reconciledSummary, "", "")
+			}); err != nil {
 				return err
 			}
 			pending.Status = domain.MigrationApplied
@@ -383,7 +398,9 @@ func (s *server) publishProject(c *fiber.Ctx) error {
 			})
 		}
 		if changes > 0 && pending.PlanFingerprint != fp {
-			_ = s.opt.Migrations.FinalizeMigration(c.UserContext(), id, pending.ID, domain.MigrationFailed, "Superseded by updated migration plan.", "", "superseded")
+			_ = s.withProjectCommitLock(c.UserContext(), id, func() error {
+				return s.opt.Migrations.FinalizeMigration(c.UserContext(), id, pending.ID, domain.MigrationFailed, "Superseded by updated migration plan.", "", "superseded")
+			})
 			pending = nil
 		}
 	}
@@ -438,7 +455,9 @@ func (s *server) publishProject(c *fiber.Ctx) error {
 			SnapshotJSON:    string(snapJSON),
 			CreatedAt:       time.Now().UTC(),
 		}
-		if err := s.opt.Migrations.CreatePendingMigration(c.UserContext(), journal); err != nil {
+		if err := s.withProjectCommitLock(c.UserContext(), id, func() error {
+			return s.opt.Migrations.CreatePendingMigration(c.UserContext(), journal)
+		}); err != nil {
 			return err
 		}
 	}
@@ -451,7 +470,9 @@ func (s *server) publishProject(c *fiber.Ctx) error {
 		return sandboxProblem(c, err)
 	}
 	if res.PlanMismatch {
-		_ = s.opt.Migrations.FinalizeMigration(c.UserContext(), id, journal.ID, domain.MigrationFailed, "Plan changed before execution; no DDL applied.", "", "plan_changed")
+		_ = s.withProjectCommitLock(c.UserContext(), id, func() error {
+			return s.opt.Migrations.FinalizeMigration(c.UserContext(), id, journal.ID, domain.MigrationFailed, "Plan changed before execution; no DDL applied.", "", "plan_changed")
+		})
 		return writeProblemWithExtensions(c, fiber.StatusConflict, "plan_changed", "The migration plan changed before execution.", map[string]any{"planFingerprint": res.PlanFingerprint})
 	}
 
@@ -459,7 +480,9 @@ func (s *server) publishProject(c *fiber.Ctx) error {
 	if stmts == nil {
 		stmts = preview.Statements
 	} else if execFP := computePlanFingerprint(engine, stmts); execFP != fp {
-		_ = s.opt.Migrations.FinalizeMigration(c.UserContext(), id, journal.ID, domain.MigrationFailed, "Executed plan diverged from approved fingerprint.", "", "plan_changed")
+		_ = s.withProjectCommitLock(c.UserContext(), id, func() error {
+			return s.opt.Migrations.FinalizeMigration(c.UserContext(), id, journal.ID, domain.MigrationFailed, "Executed plan diverged from approved fingerprint.", "", "plan_changed")
+		})
 		return writeProblemWithExtensions(c, fiber.StatusConflict, "plan_changed", "Executed plan diverged from approved fingerprint.", map[string]any{"planFingerprint": execFP})
 	}
 	finalStmtsJSON, _ := json.Marshal(stmts)
@@ -469,7 +492,9 @@ func (s *server) publishProject(c *fiber.Ctx) error {
 		status = domain.MigrationFailed
 		errMsg = res.Message
 	}
-	if err := s.opt.Migrations.FinalizeMigration(c.UserContext(), id, journal.ID, status, res.Message, string(finalStmtsJSON), errMsg); err != nil {
+	if err := s.withProjectCommitLock(c.UserContext(), id, func() error {
+		return s.opt.Migrations.FinalizeMigration(c.UserContext(), id, journal.ID, status, res.Message, string(finalStmtsJSON), errMsg)
+	}); err != nil {
 		return err
 	}
 	journal.Status = status
@@ -560,7 +585,9 @@ func (s *server) rollbackMigration(c *fiber.Ctx) error {
 	}
 
 	now := time.Now().UTC()
-	if err := s.opt.Migrations.MarkMigrationRolledBack(c.UserContext(), id, mid, user.Email, now); err != nil {
+	if err := s.withProjectCommitLock(c.UserContext(), id, func() error {
+		return s.opt.Migrations.MarkMigrationRolledBack(c.UserContext(), id, mid, user.Email, now)
+	}); err != nil {
 		return projectError(c, err)
 	}
 	journal.Status = domain.MigrationRolledBack
@@ -572,7 +599,22 @@ func (s *server) rollbackMigration(c *fiber.Ctx) error {
 	if body.RestoreModel {
 		var snap migrationSnapshot
 		if json.Unmarshal([]byte(journal.SnapshotJSON), &snap) == nil && (snap.PreviousElements != nil || snap.PreviousSchemas != nil) {
-			if proj, err := s.opt.Projects.ProjectByID(c.UserContext(), id); err == nil {
+			if atomic, ok := s.opt.Projects.(AtomicProjectStore); ok {
+				if updated, nextVer, err := atomic.MutateProject(c.UserContext(), id, nil, func(current domain.Project) (domain.Project, error) {
+					nextData, err := applySnapshotToProjectData(current.Data, snap.PreviousSchemas, snap.PreviousElements)
+					if err != nil {
+						return domain.Project{}, err
+					}
+					current.Data = nextData
+					current.UpdatedAt = now
+					return current, nil
+				}); err == nil {
+					restoredProject = json.RawMessage(updated.Data)
+					if s.events != nil {
+						s.events.Publish(studio.ProjectEvent{Type: "project.updated", ProjectID: id, Version: nextVer, Source: "http"})
+					}
+				}
+			} else if proj, err := s.opt.Projects.ProjectByID(c.UserContext(), id); err == nil {
 				if nextData, err := applySnapshotToProjectData(proj.Data, snap.PreviousSchemas, snap.PreviousElements); err == nil {
 					proj.Data = nextData
 					proj.UpdatedAt = now

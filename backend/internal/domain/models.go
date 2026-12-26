@@ -92,3 +92,18 @@ type SigningKey struct {
 	Active     bool   `gorm:"not null;default:true"`
 	CreatedAt  time.Time
 }
+
+// MCPToken is a revocable, time-limited (24h) Bearer token for authenticating MCP clients.
+type MCPToken struct {
+	ID              string   `gorm:"primaryKey;size:36"`
+	UserID          string   `gorm:"index;size:128;not null"`
+	Name            string   `gorm:"type:text;not null;default:''"`
+	TokenHash       string   `gorm:"uniqueIndex;size:64;not null"`
+	Prefix          string   `gorm:"type:text;not null;default:''"`
+	EncryptedToken  string   `gorm:"type:text;not null;default:''"`
+	AllowedProjects []string `gorm:"serializer:json;type:text"`
+	CreatedAt       time.Time
+	ExpiresAt       time.Time  `gorm:"index;not null"`
+	RevokedAt       *time.Time `gorm:"index"`
+	LastUsedAt      *time.Time
+}

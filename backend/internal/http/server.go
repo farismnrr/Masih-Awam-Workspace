@@ -23,6 +23,7 @@ import (
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/buildinfo"
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/execbroker"
 	githubsvc "github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/github"
+	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/governance"
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/mcpserver"
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/oidc"
 	"github.com/Masih-Awam/Masih-Awam-Workspace/backend/internal/oidcclient"
@@ -74,6 +75,8 @@ type Options struct {
 	OIDCRP *oidcclient.Client
 	// GitHub is the optional GitHub App OAuth & source control service.
 	GitHub *githubsvc.Service
+	// Governance optionally overrides the default live-research governance service (used in tests).
+	Governance *governance.Service
 }
 
 type server struct {
@@ -96,9 +99,11 @@ type server struct {
 	previewMgr   *execbroker.PreviewManager
 	annotations  *execbroker.AnnotationStore
 	mediaMgr     *execbroker.MediaManager
+	artifacts    *execbroker.ArtifactRegistry
 	verifySvc    *execbroker.VerifyService
 	github       *githubsvc.Service
 	githubGrants *execbroker.GitHubGrantStore
+	governance   *governance.Service
 	mcpHTTP      http.Handler
 }
 
@@ -152,6 +157,7 @@ func New(svc *oidc.Service, opt Options) *fiber.App {
 	var previewMgr *execbroker.PreviewManager
 	var annotations *execbroker.AnnotationStore
 	var mediaMgr *execbroker.MediaManager
+	var artifactReg *execbroker.ArtifactRegistry
 	var verifySvc *execbroker.VerifyService
 	var githubGrants *execbroker.GitHubGrantStore
 	if strings.TrimSpace(opt.ProjectsDir) != "" {
@@ -162,6 +168,8 @@ func New(svc *oidc.Service, opt Options) *fiber.App {
 		previewMgr = execbroker.NewPreviewManager(srcSvc, execRoot, execBroker.CacheCoordinator())
 		annotations = execbroker.NewAnnotationStore(execRoot)
 		mediaMgr = execbroker.NewMediaManager(srcSvc, execRoot, execBroker.CacheCoordinator())
+		artifactReg = execbroker.NewArtifactRegistry(srcSvc, execRoot, execbroker.DefaultArtifactPolicy())
+		execBroker.SetArtifacts(artifactReg)
 		verifySvc = execbroker.NewVerifyService(srcSvc, opt.ProjectsDir, execRoot, execBroker.CacheCoordinator())
 		githubGrants = execbroker.NewGitHubGrantStore(execRoot)
 		if opt.GitHub != nil {
@@ -182,6 +190,10 @@ func New(svc *oidc.Service, opt Options) *fiber.App {
 		mediaMgr.SetGrants(grants)
 		verifySvc.SetGrants(grants)
 	}
+	govSvc := opt.Governance
+	if govSvc == nil {
+		govSvc = governance.NewService(nil)
+	}
 	s := &server{
 		svc:          svc,
 		oidcRP:       oidcRP,
@@ -195,9 +207,11 @@ func New(svc *oidc.Service, opt Options) *fiber.App {
 		previewMgr:   previewMgr,
 		annotations:  annotations,
 		mediaMgr:     mediaMgr,
+		artifacts:    artifactReg,
 		verifySvc:    verifySvc,
 		github:       opt.GitHub,
 		githubGrants: githubGrants,
+		governance:   govSvc,
 	}
 	if opt.Projects != nil {
 		s.mcpHTTP = mcpserver.NewStreamableHTTPHandler(mcpserver.Dependencies{
@@ -211,9 +225,12 @@ func New(svc *oidc.Service, opt Options) *fiber.App {
 			PreviewManager:      previewMgr,
 			Annotations:         annotations,
 			MediaManager:        mediaMgr,
+			ArtifactRegistry:    artifactReg,
 			VerifyService:       verifySvc,
 			GitHub:              opt.GitHub,
 			GitHubGrants:        githubGrants,
+			Governance:          govSvc,
+			EnforceGovernance:   true,
 			Version:             buildinfo.Revision,
 			Screenshot:          s.captureProjectScreenshot,
 			ReferenceScreenshot: s.captureReferenceScreenshot,
@@ -361,6 +378,15 @@ func New(svc *oidc.Service, opt Options) *fiber.App {
 	v1.Post("/projects/:project/ide/media/render", s.sameOriginJSON, projectLimit, s.renderIDEMedia)
 	v1.Post("/projects/:project/ide/media/cancel", s.sameOriginJSON, projectLimit, s.cancelIDEMedia)
 	v1.Get("/projects/:project/ide/media/artifact/:renderId", s.getIDEMediaArtifact)
+	v1.Get("/projects/:project/ide/artifacts", s.listIDEArtifacts)
+	v1.Get("/projects/:project/ide/artifacts/:artifactId", s.getIDEArtifact)
+	v1.Get("/projects/:project/ide/artifacts/:artifactId/preview", s.getIDEArtifactPreview)
+	v1.Get("/projects/:project/ide/artifacts/:artifactId/preview/page/:page", s.getIDEArtifactPreviewPage)
+	v1.Get("/projects/:project/ide/artifacts/:artifactId/content", s.getIDEArtifactContent)
+	v1.Head("/projects/:project/ide/artifacts/:artifactId/content", s.getIDEArtifactContent)
+	v1.Delete("/projects/:project/ide/artifacts/:artifactId", s.sameOriginJSON, projectLimit, s.deleteIDEArtifact)
+	v1.Get("/projects/:project/ide/timeline", s.getIDETimeline)
+	v1.Put("/projects/:project/ide/timeline", s.sameOriginJSON, projectLimit, s.putIDETimeline)
 	v1.Post("/projects/:project/ide/verify", s.sameOriginJSON, projectLimit, s.verifyIDESource)
 	v1.Get("/projects/:project/ide/verify/receipts", s.listIDEVerifyReceipts)
 	v1.Post("/projects/:project/ide/publish", s.sameOriginJSON, projectLimit, s.publishIDESource)
@@ -381,6 +407,9 @@ func New(svc *oidc.Service, opt Options) *fiber.App {
 	v1.Post("/projects/:project/query", s.sameOriginJSON, byIP(opt.DataLimit), s.executeQuery)
 	v1.Get("/projects/:project/query/history", s.listQueryHistory)
 	v1.Delete("/projects/:project/query/history", s.sameOriginJSON, s.clearQueryHistory)
+	v1.Get("/governance/policy", s.getGovernancePolicy)
+	v1.Post("/governance/research/fetch", s.sameOriginJSON, s.postGovernanceResearchFetch)
+	v1.Post("/governance/research/evidence", s.sameOriginJSON, s.postGovernanceResearchEvidence)
 	v1.Get("/skills", s.listSkills)
 	v1.Get("/skills/bundle.tar.gz", s.downloadSkillsBundle)
 	v1.Get("/skills/*", s.getSkillFile)
